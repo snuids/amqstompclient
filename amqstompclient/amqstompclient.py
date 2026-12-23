@@ -21,7 +21,7 @@ import stomp
 import stomp.utils
 
 logger = logging.getLogger(__name__)
-amqclientversion = "2.1.1"
+amqclientversion = "2.1.2"
 _ACK_MODES = ("auto", "early", "manual")
 
 
@@ -369,6 +369,8 @@ class AMQClient:
             return False
 
     def send_message(self, destination, message, headers=None, content_type=None) -> bool:
+        if self._is_stopped():
+            return False
         logger.debug(
             "#=- Send Message to %s. LEN=%s",
             destination,
