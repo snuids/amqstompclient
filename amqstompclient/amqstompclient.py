@@ -21,7 +21,7 @@ import stomp
 import stomp.utils
 
 logger = logging.getLogger(__name__)
-amqclientversion = "2.1.2"
+amqclientversion = "2.1.3"
 _ACK_MODES = ("auto", "early", "manual")
 
 
@@ -48,6 +48,7 @@ class AMQListener(stomp.ConnectionListener):
         self.errors = 0
         self.globalmessages = 0
         self.received = defaultdict(int)
+        self._lock = threading.RLock()
 
     def on_connected(self, frame) -> None:
         session = getattr(frame, "headers", {}).get("session")
@@ -58,9 +59,19 @@ class AMQListener(stomp.ConnectionListener):
         logger.warning("#=- Disconnected from ActiveMQ broker")
         self.internal_conn.handle_disconnect()
 
+    def snapshot(self):
+        with self._lock:
+            return {
+                "globalerrors": self.globalerrors,
+                "errors": self.errors,
+                "globalmessages": self.globalmessages,
+                "received": dict(self.received),
+            }
+
     def on_error(self, frame) -> None:
         logger.error('#=- Received an error "%s"' % frame)
-        self.errors += 1
+        with self._lock:
+            self.errors += 1
         self.internal_conn.general_error()
 
     def on_heartbeat_timeout(self) -> None:
@@ -79,8 +90,9 @@ class AMQListener(stomp.ConnectionListener):
         destination = headers.get("destination", "NA")
         logger.debug("#=->>>> Message received (%s) PAYLOAD=%d", destination, len(message))
 
-        self.received[destination] += 1
-        self.globalmessages += 1
+        with self._lock:
+            self.received[destination] += 1
+            self.globalmessages += 1
 
         try:
             if self.callback is not None:
@@ -88,7 +100,8 @@ class AMQListener(stomp.ConnectionListener):
             else:
                 logger.warning("#=- No call back defined")
         except Exception as exc:
-            self.globalerrors += 1
+            with self._lock:
+                self.globalerrors += 1
             logger.error("ERROR:%s", exc, exc_info=True)
 
         if conn.ack_mode == "auto":
@@ -217,7 +230,14 @@ class AMQClient:
         self.client_id = client_id or server.get("client_id") or module.get("name")
         self._conn_lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
+        self._reconnect_state_lock = threading.Lock()
+        self._stats_lock = threading.RLock()
+        self._reconnect_cancel = threading.Event()
+        self._reconnect_in_progress = False
+        self._reconnect_thread = None
+        self._suppress_disconnect_callbacks = False
         self._ack_requires_subscription = False
+        self.ack_errors = 0
 
         logger.debug("#=- Subscription :%s", self.subscription)
         logger.debug("#=- Early Ack    :%s", self.earlyack)
@@ -243,12 +263,21 @@ class AMQClient:
                 return False
         return True
 
-    def disconnect(self) -> None:
-        logger.info("#=- Disconnecting...")
-        with self._conn_lock:
-            conn, self.conn = self.conn, None
+    def _should_cancel(self) -> bool:
+        return self._is_stopped() or self._reconnect_cancel.is_set()
+
+    @staticmethod
+    def _close_connection(conn) -> None:
         if conn is None:
             return
+        # Detach the listener first when supported, so closing an old
+        # connection cannot trigger a reconnect callback.
+        remove_listener = getattr(conn, "remove_listener", None)
+        if callable(remove_listener):
+            try:
+                remove_listener("simplelistener")
+            except Exception:
+                pass
         try:
             conn.disconnect()
         except Exception:
@@ -260,7 +289,37 @@ class AMQClient:
         except Exception:
             logger.debug("#=- Unable to stop transport", exc_info=True)
 
-    def create_connection(self):
+    def _drop_connection(self) -> None:
+        with self._conn_lock:
+            conn, self.conn = self.conn, None
+        self._close_connection(conn)
+
+    def disconnect(self) -> None:
+        logger.info("#=- Disconnecting...")
+        with self._conn_lock:
+            self._reconnect_cancel.set()
+            conn, self.conn = self.conn, None
+        self._close_connection(conn)
+
+    def _wait_reconnect_delay(self, delay=None) -> bool:
+        """Wait for reconnect delay; return True if cancelled/stopped."""
+        if delay is None:
+            delay = self.reconnect_delay
+        delay = max(0.0, float(delay))
+        if delay <= 0:
+            return self._should_cancel()
+        deadline = time.monotonic() + delay
+        while True:
+            if self._should_cancel():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            # Wake immediately on disconnect() via _reconnect_cancel.
+            if self._reconnect_cancel.wait(min(remaining, 0.1)):
+                return True
+
+    def create_connection(self, clear_cancel=True):
         logger.info("#=- Creating connection.")
         heartbeats = self.server.get("heartbeats", (10000, 20000))
         kwargs = {
@@ -270,57 +329,80 @@ class AMQClient:
         kwargs.update(self.connection_kwargs)
 
         with self._conn_lock:
-            if self.conn is not None:
-                try:
-                    self.conn.disconnect()
-                except Exception:
-                    pass
-            conn = self.connection_class(
-                [(self.server["ip"], self.server["port"])], **kwargs
-            )
-            self.conn = conn
-            self.listener = self.listener_class(self, self.callback)
-            conn.set_listener("simplelistener", self.listener)
-            conn.connect(
-                self.server["login"],
-                self.server["password"],
-                wait=True,
-                headers={"client-id": self.client_id},
-            )
-            if not self.is_connected():
-                raise ConnectionError("STOMP connection not established")
+            if clear_cancel:
+                self._reconnect_cancel.clear()
+            elif self._should_cancel():
+                raise ConnectionError("reconnect cancelled")
+            old_conn = self.conn
+            self.conn = None
+            previous_listener = self.listener
+            self._suppress_disconnect_callbacks = True
             try:
-                self._ack_requires_subscription = (
-                    "subscription" in inspect.signature(conn.ack).parameters
-                )
-            except (TypeError, ValueError):
-                self._ack_requires_subscription = False
-            logger.debug("#=- Login passed.")
-            self.connections += 1
+                self._close_connection(old_conn)
+            finally:
+                self._suppress_disconnect_callbacks = False
 
-            subscribed = set()
-            curid = 1
-            for sub in self.subscription:
-                if not sub or sub in subscribed:
-                    continue
-                logger.debug("#=- Subscribing to:" + sub)
-                conn.subscribe(
-                    destination=sub,
-                    id=curid,
-                    ack="client",
-                    headers={"activemq.prefetchSize": self.prefetch_size},
+            conn = None
+            try:
+                conn = self.connection_class(
+                    [(self.server["ip"], self.server["port"])], **kwargs
                 )
-                subscribed.add(sub)
-                curid += 1
+                self.conn = conn
+                self.listener = self.listener_class(self, self.callback)
+                conn.set_listener("simplelistener", self.listener)
+                conn.connect(
+                    self.server["login"],
+                    self.server["password"],
+                    wait=True,
+                    headers={"client-id": self.client_id},
+                )
+                if not self.is_connected():
+                    raise ConnectionError("STOMP connection not established")
+                try:
+                    self._ack_requires_subscription = (
+                        "subscription" in inspect.signature(conn.ack).parameters
+                    )
+                except (TypeError, ValueError):
+                    self._ack_requires_subscription = False
+                logger.debug("#=- Login passed.")
+                with self._stats_lock:
+                    self.connections += 1
+
+                subscribed = set()
+                curid = 1
+                for sub in self.subscription:
+                    if not sub or sub in subscribed:
+                        continue
+                    logger.debug("#=- Subscribing to:" + sub)
+                    conn.subscribe(
+                        destination=sub,
+                        id=curid,
+                        ack="client",
+                        headers={"activemq.prefetchSize": self.prefetch_size},
+                    )
+                    subscribed.add(sub)
+                    curid += 1
+            except Exception:
+                self.conn = None
+                self.listener = previous_listener
+                self._suppress_disconnect_callbacks = True
+                try:
+                    self._close_connection(conn)
+                finally:
+                    self._suppress_disconnect_callbacks = False
+                raise
         return conn
 
     def connect_with_retry(self, stop_event=None, initial_delay=1.0, max_delay=30.0):
         """Connect, retrying with exponential backoff until success/stop."""
         stop = stop_event if stop_event is not None else self.stop_event
+        self._reconnect_cancel.clear()
         delay = max(0.0, float(initial_delay))
         while stop is None or not stop.is_set():
+            if self._reconnect_cancel.is_set():
+                return None
             try:
-                return self.create_connection()
+                return self.create_connection(clear_cancel=False)
             except Exception as exc:
                 logger.warning(
                     "#=- Unable to connect to ActiveMQ at %s:%s: %s (retrying in %.0fs)",
@@ -329,12 +411,9 @@ class AMQClient:
                     exc,
                     delay,
                 )
-                if stop is not None:
-                    if stop.wait(delay):
-                        return None
-                else:
-                    time.sleep(delay)
-                delay = min(max(delay * 2, 1.0), max_delay)
+                if self._wait_reconnect_delay(delay):
+                    return None
+                delay = min(delay * 2 if delay > 0 else 1.0, max_delay)
         return None
 
     def ack(self, headers_or_id, subscription=None) -> bool:
@@ -365,6 +444,8 @@ class AMQClient:
                 conn.ack(ack_id)
             return True
         except Exception as exc:
+            with self._stats_lock:
+                self.ack_errors += 1
             logger.warning("#=- Unable to acknowledge message %s: %s", ack_id, exc)
             return False
 
@@ -393,19 +474,16 @@ class AMQClient:
                 destination=destination,
                 headers=send_headers or None,
             )
-            self.sent[destination] += 1
+            with self._stats_lock:
+                self.sent[destination] += 1
             return True
         except Exception as exc:
             logger.error("#=- Error raised while sending: %s", exc, exc_info=True)
-            self.disconnect()
-            if not self._is_stopped():
-                if self.stop_event is not None:
-                    self.stop_event.wait(self.reconnect_delay)
-                else:
-                    time.sleep(self.reconnect_delay)
-                if not self._is_stopped():
+            self._drop_connection()
+            if not self._should_cancel() and not self._wait_reconnect_delay():
+                if not self._should_cancel():
                     try:
-                        self.create_connection()
+                        self.create_connection(clear_cancel=False)
                     except Exception as reconnect_exc:
                         logger.error(
                             "#=- Unable to reconnect after send error: %s",
@@ -414,15 +492,18 @@ class AMQClient:
             return False
 
     def send_life_sign(self, variables=None, destination=None) -> bool:
-        if self.listener is None and self.callback is None:
-            # A publisher-only client still has a listener after create_connection.
-            pass
         target = destination or self.module.get("lifesign")
         if not target:
             logger.error(
                 "Unable to send life sign. Target queue not defined in module parameters."
             )
             return False
+        if not self.is_connected() and not self._should_cancel():
+            try:
+                self.create_connection()
+            except Exception as exc:
+                logger.error("#=- Unable to connect before sending life sign: %s", exc)
+                return False
         payload = self.generate_life_sign(variables=variables)
         return self.send_message(
             target,
@@ -432,9 +513,23 @@ class AMQClient:
 
     def generate_life_sign(self, variables=None):
         listener = self.listener
-        errors = listener.globalerrors if listener is not None else 0
-        internalerrors = listener.errors if listener is not None else 0
-        failed = errors or internalerrors or self.heartbeaterrors
+        if listener is not None:
+            listener_stats = listener.snapshot()
+        else:
+            listener_stats = {
+                "globalerrors": 0,
+                "errors": 0,
+                "globalmessages": 0,
+                "received": {},
+            }
+        with self._stats_lock:
+            heartbeaterrors = self.heartbeaterrors
+            sent = dict(self.sent)
+            connections = self.connections
+            ack_errors = self.ack_errors
+        errors = listener_stats["globalerrors"]
+        internalerrors = listener_stats["errors"]
+        failed = errors or internalerrors or heartbeaterrors or ack_errors
         payload = {
             "error": "ERRORS" if failed else "OK",
             "type": "lifesign",
@@ -444,27 +539,53 @@ class AMQClient:
             "alive": 1,
             "errors": errors,
             "internalerrors": internalerrors,
-            "heartbeaterrors": self.heartbeaterrors,
-            "messages": listener.globalmessages if listener is not None else 0,
-            "received": dict(listener.received) if listener is not None else {},
-            "sent": dict(self.sent),
+            "heartbeaterrors": heartbeaterrors,
+            "ackerrors": ack_errors,
+            "messages": listener_stats["globalmessages"],
+            "received": listener_stats["received"],
+            "sent": sent,
             "amqclientversion": amqclientversion,
             "starttimets": self.starttime.timestamp(),
             "starttime": str(self.starttime),
-            "connections": self.connections,
+            "connections": connections,
         }
         if variables:
             payload.update(variables)
         return payload
 
-    def handle_disconnect(self) -> None:
-        if self.reconnect_on_disconnect and not self._is_stopped():
+    def _schedule_reconnect(self) -> bool:
+        """Start a single background reconnect worker (never from the listener thread)."""
+        if self._should_cancel() or self._suppress_disconnect_callbacks:
+            return False
+        with self._reconnect_state_lock:
+            if self._reconnect_in_progress:
+                return False
+            self._reconnect_in_progress = True
+            worker = threading.Thread(
+                target=self._reconnect_worker,
+                name="amqstompclient-reconnect",
+                daemon=True,
+            )
+            self._reconnect_thread = worker
+        worker.start()
+        return True
+
+    def _reconnect_worker(self) -> None:
+        try:
             self.reconnect_and_listen()
+        finally:
+            with self._reconnect_state_lock:
+                self._reconnect_in_progress = False
+
+    def handle_disconnect(self) -> None:
+        if self.reconnect_on_disconnect and not self._should_cancel():
+            self._schedule_reconnect()
 
     def heartbeat_timeout(self) -> None:
-        self.heartbeaterrors += 1
-        if self.reconnect_on_heartbeat and not self._is_stopped():
-            self.reconnect_and_listen()
+        with self._stats_lock:
+            self.heartbeaterrors += 1
+        if self.reconnect_on_heartbeat and not self._should_cancel():
+            self._schedule_reconnect()
 
     def general_error(self) -> None:
         logger.error("#=- General Error.")
@@ -474,22 +595,19 @@ class AMQClient:
             os._exit(1)
 
     def listener_disconnect(self) -> None:
-        if not self._is_stopped():
-            self.reconnect_and_listen()
+        if not self._should_cancel():
+            self._schedule_reconnect()
 
     def reconnect_and_listen(self) -> bool:
         with self._reconnect_lock:
             for n in range(1, self.reconnect_attempts + 1):
-                if self._is_stopped():
+                if self._should_cancel():
                     return False
                 try:
                     logger.debug("#=- Reconnecting: Attempt %d" % n)
-                    if self.stop_event is not None:
-                        if self.stop_event.wait(self.reconnect_delay):
-                            return False
-                    else:
-                        time.sleep(self.reconnect_delay)
-                    self.create_connection()
+                    if self._wait_reconnect_delay():
+                        return False
+                    self.create_connection(clear_cancel=False)
                     return True
                 except Exception as exc:
                     logger.error("#=- Reconnect attempt failed: %s", exc)

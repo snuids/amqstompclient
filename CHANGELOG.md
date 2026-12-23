@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.1.3
+
+- Connection lifecycle hardening: closing/replacing a connection now stops the
+  old transport and removes its listener; a failed `connect()` no longer leaves
+  `self.conn`/listener pointing to a half-open connection.
+- `disconnect()` cancels any pending reconnect and never triggers
+  `reconnect_on_disconnect` during an intentional shutdown.
+- Listener-triggered reconnects (`on_disconnected`, `on_heartbeat_timeout`) run
+  in a single background daemon thread instead of blocking the `stomp.py`
+  receiver thread; cancellation wakes pending reconnect delays immediately.
+- Thread-safe statistics: listener counters and life sign snapshots are
+  protected by locks; `ack` failures are counted in `ackerrors` and reported
+  in life signs.
+- `send_life_sign()` connects before building the first life sign when
+  `auto_connect=False`, and the dead no-op check was removed.
+- `connect_with_retry()` now honors cancellation via `disconnect()` and keeps
+  true exponential backoff (with a 1 s minimum after an initial 0 delay).
+- Added tests for disconnect/reconnect races, connection replacement cleanup,
+  failed connection cleanup, ack errors, life sign auto-connect and listener
+  snapshots.
+
 ## 2.1.2
 
 - Documentation rewrite: installation, acknowledgement modes, manual/deferred

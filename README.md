@@ -18,7 +18,7 @@ pip install amqstompclient
 For a specific release from GitHub:
 
 ```shell
-pip install "amqstompclient @ https://github.com/snuids/amqstompclient/archive/refs/tags/2.1.2.tar.gz"
+pip install "amqstompclient @ https://github.com/snuids/amqstompclient/archive/refs/tags/2.1.3.tar.gz"
 ```
 
 ## Quick start — publisher and life sign
@@ -144,7 +144,7 @@ fields expected by the Nyx console:
 
 - `error` (`OK` / `ERRORS`), `type`, `eventtype`, `module`, `version`, `alive` ;
 - `errors` (callback errors), `internalerrors` (broker errors),
-  `heartbeaterrors` ;
+  `heartbeaterrors`, `ackerrors` (failed acknowledgements) ;
 - `messages`, `received`, `sent`, `connections` ;
 - `amqclientversion`, `starttimets`, `starttime`.
 
@@ -215,10 +215,16 @@ AMQClient(
 ## Reconnection and shutdown
 
 - `connect_with_retry()` retries connection failures with exponential backoff
-  until success or until `stop_event` is set.
+  until success or until `stop_event` / `disconnect()` cancels it.
 - `heartbeat_timeout` increments `heartbeaterrors` and, when
-  `reconnect_on_heartbeat` is enabled, reconnects.
-- `on_disconnected` can optionally reconnect when `reconnect_on_disconnect=True`.
+  `reconnect_on_heartbeat` is enabled, schedules a single reconnect worker.
+- `on_disconnected` can optionally reconnect when `reconnect_on_disconnect=True`;
+  listener-triggered reconnects run in a daemon thread, never in the
+  `stomp.py` receiver thread.
+- Replacing a connection closes the previous connection and stops its
+  transport; a failed `connect()` cleans up the half-open connection.
+- `client.disconnect()` cancels any pending reconnect and suppresses
+  `reconnect_on_disconnect` during the intentional shutdown.
 - `exit_on_error=False` keeps broker errors non-fatal; inspect
   `client.listener.errors` and `client.heartbeaterrors` to report them in life
   signs.

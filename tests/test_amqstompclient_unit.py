@@ -33,6 +33,10 @@ class FakeConnection:
         self.listener = listener
         self.listener_name = name
 
+    def remove_listener(self, name):
+        self.listener_removed = name
+        self.listener = None
+
     def connect(self, login, password, wait=True, headers=None):
         self.login = login
         self.password = password
@@ -72,6 +76,15 @@ class FakeConnection:
 class FakeConnection11(FakeConnection):
     def ack(self, ack_id, subscription):
         self.acked.append((ack_id, subscription))
+
+
+def wait_until(predicate, timeout=2.0, interval=0.01):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
 
 
 def frame(message_id="msg-1", destination="/topic/TEST", body=b"{}"):
@@ -367,8 +380,11 @@ class AMQClientTests(unittest.TestCase):
             subscription=[], reconnect_on_heartbeat=True, reconnect_delay=0
         )
         client2.heartbeat_timeout()
+        self.assertTrue(wait_until(lambda: client2.connections == 2))
         self.assertEqual(client2.heartbeaterrors, 1)
-        self.assertEqual(client2.connections, 2)
+        self.assertNotEqual(
+            threading.current_thread().name, "amqstompclient-reconnect"
+        )
 
     def test_on_disconnected_reconnect_hook(self):
         client = self.make_client(subscription=[], reconnect_on_disconnect=False)
@@ -381,7 +397,7 @@ class AMQClientTests(unittest.TestCase):
         )
         conn2 = FakeConnection.instances[-1]
         conn2.listener.on_disconnected()
-        self.assertEqual(client2.connections, 2)
+        self.assertTrue(wait_until(lambda: client2.connections == 2))
 
     def test_general_error_non_fatal_and_fatal(self):
         client = self.make_client(subscription=[], exit_on_error=False)
@@ -435,6 +451,104 @@ class AMQClientTests(unittest.TestCase):
         self.assertIsNotNone(conn)
         self.assertEqual(attempts["count"], 3)
         self.assertTrue(client.is_connected())
+
+    def test_disconnect_does_not_trigger_reconnect_on_disconnect(self):
+        client = self.make_client(
+            subscription=[],
+            reconnect_on_disconnect=True,
+            reconnect_delay=0,
+        )
+        conn = FakeConnection.instances[-1]
+        client.disconnect()
+        time.sleep(0.05)
+        self.assertEqual(client.connections, 1)
+        self.assertTrue(conn.disconnected)
+        self.assertTrue(conn.transport_stopped)
+        self.assertFalse(client._reconnect_in_progress)
+
+    def test_create_connection_closes_old_connection_and_transport(self):
+        client = self.make_client(subscription=[])
+        old = FakeConnection.instances[-1]
+        old.set_listener("simplelistener", old.listener)
+        # Replace the connection explicitly; the old transport must be stopped.
+        client.create_connection()
+        self.assertTrue(old.disconnected)
+        self.assertTrue(old.transport_stopped)
+        self.assertTrue(old.listener_removed == "simplelistener")
+        self.assertEqual(client.connections, 2)
+        self.assertIsNot(client.conn, old)
+        self.assertTrue(client.is_connected())
+
+    def test_failed_create_connection_cleans_up_half_open_connection(self):
+        stop = threading.Event()
+        attempts = {"count": 0}
+
+        class FailOnceConnection(FakeConnection):
+            def connect(self, *args, **kwargs):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise ConnectionError("connect failed")
+                super().connect(*args, **kwargs)
+
+        client = amq.AMQClient(
+            {"ip": "amqc", "port": 61613, "login": "admin", "password": "x",
+             "connection_class": FailOnceConnection},
+            {"name": "FAIL", "version": "1"},
+            [],
+            auto_connect=False,
+            stop_event=stop,
+            reconnect_delay=0,
+        )
+        with self.assertRaises(ConnectionError):
+            client.create_connection()
+        failed = FailOnceConnection.instances[-1]
+        self.assertTrue(failed.disconnected)
+        self.assertTrue(failed.transport_stopped)
+        self.assertIsNone(client.conn)
+        self.assertIsNone(client.listener)
+        self.assertIsNotNone(client.create_connection())
+        self.assertEqual(client.connections, 1)
+
+    def test_disconnect_cancels_pending_reconnect(self):
+        client = self.make_client(
+            subscription=[],
+            reconnect_on_disconnect=True,
+            reconnect_delay=5,
+        )
+        conn = FakeConnection.instances[-1]
+        conn.listener.on_disconnected()
+        self.assertTrue(client._reconnect_in_progress)
+        client.disconnect()
+        self.assertTrue(wait_until(lambda: not client._reconnect_in_progress))
+        self.assertEqual(client.connections, 1)
+        self.assertFalse(client.is_connected())
+
+    def test_ack_failure_increments_ackerrors_in_life_sign(self):
+        client = self.make_client(subscription=[])
+        conn = FakeConnection.instances[-1]
+        with mock.patch.object(conn, "ack", side_effect=RuntimeError("ack failed")):
+            self.assertFalse(client.ack("ack-1"))
+        payload = client.generate_life_sign()
+        self.assertEqual(payload["ackerrors"], 1)
+        self.assertEqual(payload["error"], "ERRORS")
+
+    def test_send_life_sign_with_auto_connect_false_connects_first(self):
+        client = self.make_client(subscription=[], auto_connect=False)
+        self.assertIsNone(client.conn)
+        self.assertTrue(client.send_life_sign())
+        self.assertTrue(client.is_connected())
+        payload = json.loads(FakeConnection.instances[-1].sent[-1]["body"])
+        self.assertEqual(payload["connections"], 1)
+        self.assertEqual(payload["error"], "OK")
+
+    def test_listener_snapshot_is_consistent_copy(self):
+        client = self.make_client(subscription=[])
+        conn = FakeConnection.instances[-1]
+        conn.listener.on_message(frame(message_id="m1", destination="/topic/X"))
+        snapshot = conn.listener.snapshot()
+        snapshot["received"]["/topic/X"] = 99
+        self.assertEqual(client.listener.received["/topic/X"], 1)
+        self.assertEqual(client.listener.snapshot()["globalmessages"], 1)
 
     def test_disconnect_stops_transport_and_clears_state(self):
         client = self.make_client(subscription=[])
