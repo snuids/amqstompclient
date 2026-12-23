@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "amqstompclient"
-version = "2.0.3"
+version = "2.1.0"
 description = "ActiveMQ STOMP Client for Python"
 readme = "README.md"
 authors = [{ name = "snuids" }]
