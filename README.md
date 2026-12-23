@@ -18,7 +18,7 @@ pip install amqstompclient
 For a specific release from GitHub:
 
 ```shell
-pip install "amqstompclient @ https://github.com/snuids/amqstompclient/archive/refs/tags/2.1.3.tar.gz"
+pip install "amqstompclient @ https://github.com/snuids/amqstompclient/archive/refs/tags/2.2.0.tar.gz"
 ```
 
 ## Quick start — publisher and life sign
@@ -86,7 +86,7 @@ or `server["ack_mode"]`):
 
 | Mode | Behaviour | Typical use |
 | --- | --- | --- |
-| `auto` | Acknowledges after the callback returns (default) | simple consumers |
+| `auto` | Acknowledges after a successful callback (default); a callback exception leaves the message unacknowledged for redelivery | simple consumers |
 | `early` | Acknowledges before calling the callback | at-most-once consumers; also enabled by legacy `server["earlyack"] = True` |
 | `manual` | Never acknowledges automatically; the caller calls `client.ack(headers)` | batch consumers that flush to a database/Elasticsearch before acking |
 
@@ -177,6 +177,7 @@ AMQClient(
     client_id=None,
     reconnect_on_disconnect=False,
     reconnect_on_heartbeat=True,
+    ack_on_callback_error=False,
 )
 ```
 
@@ -198,6 +199,7 @@ AMQClient(
 | `exit_on_error` | `True` | keep legacy `os._exit(1)` on broker error; set `False` for managed services |
 | `reconnect_on_disconnect` | `False` | trigger reconnect from `on_disconnected` |
 | `reconnect_on_heartbeat` | `True` | trigger reconnect from `on_heartbeat_timeout` |
+| `ack_on_callback_error` | `False` | legacy auto-ack even when the callback raises; keep `False` to allow broker redelivery |
 
 ### Methods
 

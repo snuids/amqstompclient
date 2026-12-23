@@ -21,7 +21,7 @@ import stomp
 import stomp.utils
 
 logger = logging.getLogger(__name__)
-amqclientversion = "2.1.3"
+amqclientversion = "2.2.0"
 _ACK_MODES = ("auto", "early", "manual")
 
 
@@ -94,18 +94,26 @@ class AMQListener(stomp.ConnectionListener):
             self.received[destination] += 1
             self.globalmessages += 1
 
+        callback_failed = False
         try:
             if self.callback is not None:
                 self.callback(destination, message, headers)
             else:
                 logger.warning("#=- No call back defined")
         except Exception as exc:
+            callback_failed = True
             with self._lock:
                 self.globalerrors += 1
             logger.error("ERROR:%s", exc, exc_info=True)
 
-        if conn.ack_mode == "auto":
+        if conn.ack_mode == "auto" and (
+            not callback_failed or conn.ack_on_callback_error
+        ):
             conn.ack(headers)
+        elif conn.ack_mode == "auto":
+            logger.debug(
+                "Callback failed; message not acknowledged so broker can redeliver"
+            )
         logger.debug("#=-<<<< Message handled")
 
 
@@ -139,6 +147,10 @@ class AMQClient:
             error; set false for managed services that count errors instead.
         client_id: client-id header (defaults to ``module["name"]``).
         reconnect_on_disconnect: trigger reconnection from ``on_disconnected``.
+        reconnect_on_heartbeat: trigger reconnection from ``on_heartbeat_timeout``.
+        ack_on_callback_error: in ``auto`` ack mode, acknowledge even when the
+            callback raised (legacy behaviour). Default false: the message is
+            left unacknowledged so ActiveMQ can redeliver it.
     """
 
     def __init__(
@@ -162,6 +174,7 @@ class AMQClient:
         client_id=None,
         reconnect_on_disconnect=False,
         reconnect_on_heartbeat=True,
+        ack_on_callback_error=False,
     ):
         logger.debug("#=-" * 20)
         logger.debug("#=- Starting AMQ Connection%s", amqclientversion)
@@ -227,6 +240,9 @@ class AMQClient:
         self.reconnect_on_heartbeat = bool(
             server.get("reconnect_on_heartbeat", reconnect_on_heartbeat)
         )
+        self.ack_on_callback_error = bool(
+            server.get("ack_on_callback_error", ack_on_callback_error)
+        )
         self.client_id = client_id or server.get("client_id") or module.get("name")
         self._conn_lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
@@ -289,10 +305,13 @@ class AMQClient:
         except Exception:
             logger.debug("#=- Unable to stop transport", exc_info=True)
 
-    def _drop_connection(self) -> None:
+    def _drop_connection(self, expected_conn=None) -> bool:
         with self._conn_lock:
+            if expected_conn is not None and self.conn is not expected_conn:
+                return False
             conn, self.conn = self.conn, None
         self._close_connection(conn)
+        return True
 
     def disconnect(self) -> None:
         logger.info("#=- Disconnecting...")
@@ -468,8 +487,9 @@ class AMQClient:
                 logger.error("#=- Unable to reconnect before sending: %s", exc)
                 return False
 
+        conn = self.conn
         try:
-            self.conn.send(
+            conn.send(
                 body=message,
                 destination=destination,
                 headers=send_headers or None,
@@ -479,7 +499,14 @@ class AMQClient:
             return True
         except Exception as exc:
             logger.error("#=- Error raised while sending: %s", exc, exc_info=True)
-            self._drop_connection()
+            dropped = self._drop_connection(expected_conn=conn)
+            if not dropped:
+                # Another thread already replaced this connection with a
+                # healthy one; do not tear down the new connection.
+                logger.debug(
+                    "#=- Connection changed concurrently; keeping new connection"
+                )
+                return False
             if not self._should_cancel() and not self._wait_reconnect_delay():
                 if not self._should_cancel():
                     try:

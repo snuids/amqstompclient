@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0
+
+- `ack_mode="auto"` no longer acknowledges a message when its callback raised;
+  the message stays unacknowledged for ActiveMQ redelivery. Set
+  `ack_on_callback_error=True` (constructor or `server`) to restore the legacy
+  always-ack behaviour.
+- `send_message()` now captures the connection it uses and only drops that
+  connection on failure; a concurrent reconnect that already installed a new
+  healthy connection is no longer torn down.
+- Added a concurrency/race test for send vs reconnect and tests for the new
+  callback-error acknowledgement policy.
+
 ## 2.1.3
 
 - Connection lifecycle hardening: closing/replacing a connection now stops the

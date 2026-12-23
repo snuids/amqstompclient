@@ -260,14 +260,26 @@ class AMQClientTests(unittest.TestCase):
         self.assertEqual(conn.acked, [])
         self.assertEqual(client.listener.globalerrors, 1)
 
-    def test_callback_exception_in_auto_mode_keeps_legacy_ack(self):
+    def test_callback_exception_in_auto_mode_does_not_ack_by_default(self):
         def boom(destination, body, headers):
             raise ValueError("boom")
 
         client = self.make_client(callback=boom)
         conn = FakeConnection.instances[-1]
         conn.listener.on_message(frame())
-        # Historical auto mode acked after the callback even when it raised.
+        self.assertEqual(conn.acked, [])
+        self.assertEqual(client.listener.globalerrors, 1)
+
+    def test_callback_exception_in_auto_mode_can_ack_with_legacy_option(self):
+        def boom(destination, body, headers):
+            raise ValueError("boom")
+
+        client = self.make_client(
+            callback=boom,
+            server={"ack_on_callback_error": True},
+        )
+        conn = FakeConnection.instances[-1]
+        conn.listener.on_message(frame())
         self.assertEqual(conn.acked, ["ack-msg-1"])
         self.assertEqual(client.listener.globalerrors, 1)
 
@@ -318,6 +330,24 @@ class AMQClientTests(unittest.TestCase):
         self.assertEqual(client.connections, 2)
         self.assertEqual(client.sent.get("/topic/OUT", 0), 0)
         self.assertFalse(FakeConnection.instances[-1].fail_send)
+
+    def test_send_failure_does_not_drop_new_connection_created_concurrently(self):
+        client = self.make_client(subscription=[])
+        old = FakeConnection.instances[-1]
+
+        def racing_send(*args, **kwargs):
+            # Simulate a reconnect worker replacing self.conn while the old
+            # connection is still sending.
+            client.create_connection()
+            raise ConnectionError("old connection send failed")
+
+        old.send = racing_send
+        self.assertFalse(client.send_message("/topic/OUT", "hello"))
+        self.assertEqual(client.connections, 2)
+        self.assertIsNot(client.conn, old)
+        self.assertTrue(client.is_connected())
+        self.assertTrue(old.disconnected)
+        self.assertTrue(old.transport_stopped)
 
     def test_send_message_failure_when_stopped_does_not_reconnect(self):
         stop = threading.Event()
