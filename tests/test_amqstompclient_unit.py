@@ -176,10 +176,24 @@ class AMQClient210Tests(unittest.TestCase):
         self.assertTrue(client.send_life_sign(variables={"platform": "test", "icon": "database"}))
         payload = json.loads(conn.sent[-1]["body"])
         self.assertEqual(payload["module"], "TEST")
-        self.assertEqual(payload["amqclientversion"], "2.1.0")
+        self.assertEqual(payload["amqclientversion"], "2.1.1")
         self.assertEqual(payload["platform"], "test")
         self.assertEqual(payload["icon"], "database")
         self.assertEqual(payload["error"], "OK")
+
+    def test_ack_supports_stomp11_subscription_signature(self):
+        class FakeConnection11(FakeConnection):
+            def ack(self, ack_id, subscription):
+                self.acked.append((ack_id, subscription))
+
+        client = self.make_client(
+            server={"connection_class": FakeConnection11},
+            connection_class=FakeConnection11,
+            ack_mode="manual",
+        )
+        conn = FakeConnection11.instances[-1]
+        self.assertTrue(client.ack(frame().headers))
+        self.assertEqual(conn.acked, [("ack-msg-1", "1")])
 
     def test_general_error_can_be_non_fatal(self):
         client = self.make_client(exit_on_error=False)

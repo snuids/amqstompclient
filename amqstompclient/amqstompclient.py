@@ -9,6 +9,7 @@ can acknowledge a message only after their batch has been committed.
 
 from collections import defaultdict
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ import stomp
 import stomp.utils
 
 logger = logging.getLogger(__name__)
-amqclientversion = "2.1.0"
+amqclientversion = "2.1.1"
 _ACK_MODES = ("auto", "early", "manual")
 
 
@@ -216,6 +217,7 @@ class AMQClient:
         self.client_id = client_id or server.get("client_id") or module.get("name")
         self._conn_lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
+        self._ack_requires_subscription = False
 
         logger.debug("#=- Subscription :%s", self.subscription)
         logger.debug("#=- Early Ack    :%s", self.earlyack)
@@ -287,6 +289,12 @@ class AMQClient:
             )
             if not self.is_connected():
                 raise ConnectionError("STOMP connection not established")
+            try:
+                self._ack_requires_subscription = (
+                    "subscription" in inspect.signature(conn.ack).parameters
+                )
+            except (TypeError, ValueError):
+                self._ack_requires_subscription = False
             logger.debug("#=- Login passed.")
             self.connections += 1
 
@@ -334,6 +342,9 @@ class AMQClient:
 
         For ``ack_mode="manual"`` the consumer callback stores the headers and
         calls this method after its database/Elasticsearch commit succeeded.
+        STOMP 1.1 requires the subscription id as second argument while STOMP
+        1.2 only takes the ack/message id, so the client adapts to its
+        connection class automatically.
         """
         conn = self.conn
         if conn is None:
@@ -341,12 +352,17 @@ class AMQClient:
         if isinstance(headers_or_id, dict):
             headers = headers_or_id
             ack_id = headers.get("ack") or headers.get("message-id")
+            if subscription is None:
+                subscription = headers.get("subscription")
         else:
             ack_id = headers_or_id
         if not ack_id:
             return False
         try:
-            conn.ack(ack_id)
+            if self._ack_requires_subscription:
+                conn.ack(ack_id, subscription)
+            else:
+                conn.ack(ack_id)
             return True
         except Exception as exc:
             logger.warning("#=- Unable to acknowledge message %s: %s", ack_id, exc)
