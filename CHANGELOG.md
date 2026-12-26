@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Mask the broker password in debug logs with a fixed `*****` value (no
+  password-length leak).
+- Moved `simpletest.py` from the installed `amqstompclient` package to
+  `examples/simpletest.py` and read broker credentials from environment
+  variables.
+- Removed the tracked `.DS_Store` file and ignored it in Git.
+
 ## 2.2.0
 
 - `ack_mode="auto"` no longer acknowledges a message when its callback raised;

@@ -183,8 +183,7 @@ class AMQClient:
         logger.debug("#=- IP           :%s", server.get("ip"))
         logger.debug("#=- Port         :%s", server.get("port"))
         logger.debug("#=- Login        :%s", server.get("login"))
-        password = server.get("password") or ""
-        logger.debug("#=- Password     :%s", "*" * len(password))
+        logger.debug("#=- Password     : *****")
         logger.debug("#=- Subscription :%s", subscription)
         logger.debug("#=- Beat         :%s", heart_beat_receive_scale)
 
